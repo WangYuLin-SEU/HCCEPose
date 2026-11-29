@@ -5,6 +5,8 @@ import hashlib
 import importlib
 import json
 import os
+import re
+import runpy
 import subprocess
 import sys
 import zipfile
@@ -13,6 +15,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pytest
+from pycocotools import mask as mask_utils
 
 project_dir = Path(__file__).resolve().parents[1]
 # Load the adjacent command helpers without depending on the working directory.
@@ -144,3 +147,89 @@ def test_bundled_archives_keep_functional_sources_without_embedded_history():
                 for name in ['scripts/eval_bop19_pose.py', 'scripts/eval_calc_errors.py', 'scripts/eval_calc_scores.py', 'bop_toolkit_lib/renderer.py']:
                     assert 'bop_toolkit/' + name in names
                 assert 'BOP_PATH' in z.read('bop_toolkit/bop_toolkit_lib/config.py').decode()
+
+
+@pytest.fixture(scope='module')
+def bundled_toolkit(tmp_path_factory):
+    root = tmp_path_factory.mktemp('scoring_toolkit')
+    with zipfile.ZipFile(project_dir / 'bop_toolkit.zip') as archive:
+        archive.extractall(root)
+    return root / 'bop_toolkit'
+
+
+def test_toolkit_readme_evaluators_have_working_help(bundled_toolkit):
+    """Execute the documented entry files without datasets or evaluation models.
+    执行文档中的实际入口，不需要数据集或评测模型。
+    """
+    readme = (bundled_toolkit / 'README.md').read_text()
+    scripts = re.findall(r'python\s+(scripts/eval_bop\w+\.py)', readme)
+    assert scripts
+    for script in scripts:
+        result = subprocess.run([sys.executable, str(bundled_toolkit / script), '--help'],
+                                text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+        assert '--results_path' in result.stdout and '--result_filenames' in result.stdout
+
+
+@pytest.mark.parametrize('compressed', [False, True])
+def test_coco_scorer_accepts_exported_rle_without_rewriting_results(bundled_toolkit, tmp_path, compressed):
+    """Run real COCO scoring on one perfect mask with exported placeholder boxes.
+    使用真实 COCO 评分器检查导出 RLE 和占位边框，不改写原始结果文件。
+    """
+    dataset = tmp_path / 'data/lmo'
+    scene = dataset / 'test/000002'
+    scene.mkdir(parents=True)
+    (dataset / 'test_targets_bop19.json').write_text(json.dumps([
+        {'scene_id': 2, 'im_id': 3, 'obj_id': 1, 'inst_count': 1}]))
+    binary = np.zeros((64, 64), np.uint8)
+    binary[8:56, 8:56] = 1
+    encoded = mask_utils.encode(np.asfortranarray(binary))
+    encoded['counts'] = encoded['counts'].decode('ascii')
+    rle = encoded if compressed else {'size': [64, 64], 'counts': [520] + [48, 16] * 47 + [48, 520]}
+    gt = {'images': [{'id': 3, 'width': 64, 'height': 64}],
+          'categories': [{'id': 1, 'name': 'object'}],
+          'annotations': [{'id': 1, 'image_id': 3, 'category_id': 1, 'iscrowd': 0,
+                           'bbox': [8, 8, 48, 48], 'area': 2304, 'segmentation': rle}]}
+    (scene / 'scene_gt_coco.json').write_text(json.dumps(gt))
+    results = tmp_path / 'seg2d_lmo-test.json'
+    results.write_text(json.dumps([{'scene_id': 2, 'image_id': 3, 'category_id': 1,
+                                   'score': 1.0, 'bbox': [-1, -1, -1, -1],
+                                   'segmentation': rle, 'time': -1}]))
+    original = results.read_bytes()
+    env = os.environ.copy()
+    env['BOP_PATH'] = str(tmp_path / 'data')
+    evaluation = tmp_path / 'evaluation'
+    command = [sys.executable, str(bundled_toolkit / 'scripts/eval_bop22_coco.py'),
+               '--results_path', str(tmp_path), '--result_filenames', results.name,
+               '--eval_path', str(evaluation), '--ann_type', 'segm']
+    completed = subprocess.run(command, env=env, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    score = json.loads((evaluation / results.stem / 'scores_bop22_coco_segm.json').read_text())
+    assert score['AP'] == pytest.approx(1.0)
+    assert score['AP_medium'] == pytest.approx(1.0)
+    assert results.read_bytes() == original
+
+
+@pytest.mark.parametrize('script,filename', [
+    ('eval_calc_errors.py', 'det6d_lmo-test.csv'),
+    ('eval_bop22_coco.py', 'seg2d_lmo-test.json'),
+])
+def test_scoring_copy_names_reach_the_correct_dataset_split(bundled_toolkit, monkeypatch, script, filename):
+    """Run each real parser up to the dataset boundary, without scoring or rendering.
+    运行真实解析器至数据集查询边界，不执行评分或渲染。
+    """
+    monkeypatch.syspath_prepend(str(bundled_toolkit))
+    # The library is imported only after its archived files are extracted.
+    # 工具库先从归档解压，再通过实际模块加载器导入。
+    parameters = importlib.import_module('bop_toolkit_lib.dataset_params')
+    observed = []
+
+    def dataset_lookup(root, dataset, split, split_type=None):
+        observed.append((dataset, split, split_type))
+        raise RuntimeError('Dataset lookup reached')
+
+    monkeypatch.setattr(parameters, 'get_split_params', dataset_lookup)
+    monkeypatch.setattr(sys, 'argv', [script, '--result_filenames', filename])
+    with pytest.raises(RuntimeError, match='Dataset lookup reached'):
+        runpy.run_path(str(bundled_toolkit / 'scripts' / script), run_name='__main__')
+    assert observed == [('lmo', 'test', None)]

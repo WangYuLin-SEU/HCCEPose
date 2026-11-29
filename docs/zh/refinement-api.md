@@ -94,6 +94,8 @@ results_rgbd = tester.predict(cam_K, image_bgr, [1], depth=depth_m, use_megapose
 
 不传深度选择 RGB 模型，传入配准米制深度选择 RGB-D。`register_megapose` 为加载器中的物体注册毫米网格；推理在独立子环境中执行。评分与有效实例索引见[结果字段](results-api.md)。
 
+Tester 只精修 PnP 成功、位姿有限且深度为正的初值。跳过的实例保留原始位姿和 `pnp_success` 标志；精修结果非有限或深度非正时不覆盖初值。`megapose_valid_pose_ids` 指向原实例行，`megapose_scores` 与这些索引顺序一致。
+
 ## 重复处理与资源准备
 
 多帧应用应复用已初始化的 HccePose 和 WAPR 对象。`Refinement.refinement_group` 同时提供 `Refinement_MP`、`Refinement_WAPR` 及共用 RGB-D 读取和掩码还原。创建 `Refinement_WAPR` 不加载位姿权重，第一次非空推理才构造公开后端，此时可能准备运行资源。离线前按[安装说明](installation.md)准备对应缓存。

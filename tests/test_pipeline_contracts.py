@@ -18,13 +18,14 @@ import pytest
 import torch
 import ultralytics
 from torchvision.transforms.functional import normalize
+from ultralytics.data.utils import check_det_dataset
 
 project_dir = Path(__file__).resolve().parents[1]
 # Import project code relative to this test file, including external pytest launchers.
 # 从当前测试文件定位项目代码，支持从仓库外启动 pytest。
 sys.path.insert(0, str(project_dir))
 
-from HccePose import PnP_solver, network_model
+from HccePose import PnP_solver, hccepose_acceleration, network_model
 from HccePose.metric import add_s
 from HccePose.network_model import load_checkpoint
 from HccePose.tester import Tester as HccePoseTester
@@ -362,6 +363,101 @@ def test_yolo_conversion_entry_keeps_single_relative_root(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize('absolute', [False, True])
+@pytest.mark.parametrize('change_directory', [False, True])
+def test_generated_yolo_yaml_is_consumed_by_ultralytics(tmp_path, monkeypatch, absolute, change_directory):
+    """Run the actual generator and pinned consumer without training or font downloads.
+    运行真实生成器与锁定版本的消费者，不启动训练，也不下载无关字体。
+    """
+    monkeypatch.chdir(tmp_path)
+    output = Path('data/demo/yolo11/train_obj_s')
+    (output / 'images').mkdir(parents=True)
+    assert cv2.imwrite(str(output / 'images/sample.png'), np.zeros((8, 8, 3), np.uint8))
+    for split in ['train', 'val']:
+        (output / ('autosplit_' + split + '.txt')).write_text('./images/sample.png\n')
+    config = label.generate_yaml(str(output.resolve() if absolute else output), ['2', '1'])
+    expected_root = output.resolve()
+    monkeypatch.setattr('ultralytics.data.utils.check_font', lambda *args, **kwargs: None)
+    if change_directory:
+        (tmp_path / 'consumer').mkdir()
+        monkeypatch.chdir(tmp_path / 'consumer')
+    data = check_det_dataset(config, autodownload=False)
+    assert Path(data['train']) == expected_root / 'autosplit_train.txt'
+    assert Path(data['val']) == expected_root / 'autosplit_val.txt'
+    assert data['names'] == {0: '2', 1: '1'}
+
+
+@pytest.mark.parametrize('provider', ['onnx', 'tensorrt'])
+@pytest.mark.parametrize('device,expected', [('cuda:1', 1), ('cuda:2', 2), ('cuda', 3)])
+def test_ort_providers_follow_logical_cuda_device(tmp_path, monkeypatch, provider, device, expected):
+    """Observe real provider construction without claiming a multi-GPU inference test.
+    记录真实 provider 配置，不将配置检查冒充多卡推理验证。
+    """
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '5,7,9,11')
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 3)
+    runner = object.__new__(hccepose_acceleration.HccePoseOnnxRunner)
+    runner.device = torch.device(device)
+    runner.provider = provider
+    runner.cache_dir = tmp_path
+    runner.onnx_path = tmp_path / 'unused.onnx'
+    ort = SimpleNamespace(
+        get_available_providers=lambda: ['TensorrtExecutionProvider', 'CUDAExecutionProvider', 'CPUExecutionProvider'],
+        InferenceSession=lambda path, providers: providers,
+    )
+    monkeypatch.setattr(hccepose_acceleration, '_import_onnx_modules', lambda: (None, ort))
+    monkeypatch.setattr(hccepose_acceleration, '_prepare_onnxruntime_cuda', lambda *args: None)
+    monkeypatch.setattr(hccepose_acceleration, '_prepare_tensorrt_libraries', lambda: None)
+    providers = runner._create_session()
+    options = {item[0]: item[1] for item in providers if isinstance(item, tuple)}
+    assert options['CUDAExecutionProvider']['device_id'] == expected
+    if provider == 'tensorrt':
+        assert options['TensorrtExecutionProvider']['device_id'] == expected
+        assert options['TensorrtExecutionProvider']['trt_engine_cache_path'] == str(tmp_path / 'trt_engine_cache')
+    assert os.environ['CUDA_VISIBLE_DEVICES'] == '5,7,9,11'
+
+
+def test_empty_monitoring_fails_before_changing_network_state():
+    script = runpy.run_path(str(project_dir / 's4_p2_train_bf_pbr.py'))
+    net = torch.nn.Identity()
+    with pytest.raises(ValueError, match='Monitoring loader is empty'):
+        script['test'](None, None, net, [])
+    assert net.training
+
+
+@pytest.mark.parametrize('count,expected', [(48, 0), (100, 1), (1000, 10)])
+def test_monitoring_fraction_is_preserved(loader, count, expected):
+    dataset = object.__new__(loader.test_bop_dataset_back_front)
+    dataset.dataset_info = {'obj_info': {'obj_000001': [{}] * count}}
+    dataset.bop_dataset_item = SimpleNamespace(model_info={'1': {}})
+    dataset.ratio = 0.01
+    dataset.update_obj_id(1, 'unused.ply')
+    assert len(dataset) == expected
+
+
+@pytest.mark.parametrize('count', [0, 23, 48])
+def test_training_rejects_empty_batches_before_model_loading(loader, monkeypatch, count):
+    dataset = SimpleNamespace(obj_id_list=[1], obj_model_list=['unused.ply'], obj_info_list=[{}])
+
+    class DatasetRows:
+        def __init__(self, *args, ratio=1.0, **kwargs):
+            self.ratio = ratio
+        def update_obj_id(self, *args):
+            self.count = int(count * self.ratio)
+        def __len__(self):
+            return self.count
+
+    def unexpected_model(*args, **kwargs):
+        pytest.fail('Dataset preflight must finish before loading a network')
+
+    monkeypatch.setattr(loader, 'bop_dataset', lambda *args, **kwargs: dataset)
+    monkeypatch.setattr(loader, 'train_bop_dataset_back_front', DatasetRows)
+    monkeypatch.setattr(loader, 'test_bop_dataset_back_front', DatasetRows)
+    monkeypatch.setattr(network_model, 'HccePose_BF_Net', unexpected_model)
+    monkeypatch.setattr(sys, 'argv', ['s4_p2_train_bf_pbr.py'])
+    with pytest.raises(ValueError, match='Object 1: .*training records, .*monitoring records'):
+        runpy.run_path(str(project_dir / 's4_p2_train_bf_pbr.py'), run_name='__main__')
+
+
+@pytest.mark.parametrize('absolute', [False, True])
 def test_yolo_model_save_path_matches_inference_layout(tmp_path, monkeypatch, absolute):
     monkeypatch.chdir(tmp_path)
     config = Path('data/demo/yolo11/train_obj_s/yolo_configs/data_objs.yaml')
@@ -411,18 +507,35 @@ def test_nan_recovery_resets_regular_and_sync_batch_norm(loader):
 
 
 @pytest.mark.parametrize('with_seed', [False, True])
-def test_megapose_job_reorders_pose_score_and_identity_together(tmp_path, monkeypatch, with_seed):
+@pytest.mark.parametrize('separate_renderers', [False, True])
+@pytest.mark.parametrize('failure', [None, 'inference', 'output'])
+def test_megapose_job_reorders_pose_score_and_identity_together(
+        tmp_path, monkeypatch, with_seed, separate_renderers, failure):
     pd = pytest.importorskip('pandas')
     poses = torch.eye(4).repeat(3, 1, 1)
     poses[:, 2, 3] = torch.tensor([300., 100., 200.])
     predictions = SimpleNamespace(infos=pd.DataFrame({'instance_id': [2, 0, 1],
                                                       'pose_score': [.2, .8, .5]}), poses=poses)
+    closed = []
+
+    class Renderer:
+        def stop(self): closed.append(self)
+
+    coarse_renderer = Renderer()
+    refiner_renderer = Renderer() if separate_renderers else coarse_renderer
+    models = (SimpleNamespace(renderer=coarse_renderer), SimpleNamespace(renderer=refiner_renderer), None)
 
     class Estimator:
         def __init__(self, **kwargs): pass
         def cuda(self): return self
-        def run_inference_pipeline(self, *args, **kwargs): return predictions, {}
-        def forward_refiner(self, *args, **kwargs): return {'iteration=5': predictions}, {}
+        def run_inference_pipeline(self, *args, **kwargs):
+            if failure == 'inference':
+                raise RuntimeError('Inference failed')
+            return predictions, {}
+        def forward_refiner(self, *args, **kwargs):
+            if failure == 'inference':
+                raise RuntimeError('Inference failed')
+            return {'iteration=5': predictions}, {}
 
     class Observation:
         @classmethod
@@ -437,7 +550,7 @@ def test_megapose_job_reorders_pose_score_and_identity_together(tmp_path, monkey
         'megapose.datasets.object_dataset': {'RigidObject': SimpleNamespace, 'RigidObjectDataset': list},
         'megapose.inference.pose_estimator': {'PoseEstimator': Estimator},
         'megapose.inference.types': {'ObservationTensor': Observation},
-        'megapose.inference.utils': {'load_pose_models': lambda **kwargs: (None, None, None)},
+        'megapose.inference.utils': {'load_pose_models': lambda **kwargs: models},
         'megapose.utils.tensor_collection': {'PandasTensorCollection': Collection},
     }.items():
         module = types.ModuleType(name)
@@ -454,7 +567,18 @@ def test_megapose_job_reorders_pose_score_and_identity_together(tmp_path, monkey
                                   'labels': ['a', 'b', 'c'], 'has_depth': False, 'has_initial_poses': with_seed}))
     np.savez(inputs, rgb=np.zeros((2, 2, 3), np.uint8), K=np.eye(3),
              bboxes_xyxy=np.zeros((3, 4)), initial_poses=np.tile(np.eye(4), (3, 1, 1)))
+    # Shared renderers close once, including inference errors and real file-write failures.
+    # 共享渲染器只关闭一次；推理错误及真实文件写入错误也必须完成收尾。
+    if failure == 'output':
+        output.mkdir()
+    if failure is not None:
+        expected_error = RuntimeError if failure == 'inference' else IsADirectoryError
+        with pytest.raises(expected_error):
+            MegaPose._run_megapose_job(config, inputs, output)
+        assert closed == ([coarse_renderer, refiner_renderer] if separate_renderers else [coarse_renderer])
+        return
     MegaPose._run_megapose_job(config, inputs, output)
+    assert closed == ([coarse_renderer, refiner_renderer] if separate_renderers else [coarse_renderer])
     with np.load(output) as result:
         np.testing.assert_array_equal(result['valid_ids'], [0, 1, 2])
         np.testing.assert_array_equal(result['poses'][:, 2, 3], [100., 200., 300.])

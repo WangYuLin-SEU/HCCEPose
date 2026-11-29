@@ -28,7 +28,7 @@ tester = Tester(
 | `hccepose_vis` | Overrides `show_op` when not `None`; controls the four base visualization fields. |
 | `CUDA_DEVICE` | CUDA index as a string, such as `'0'`. The current inference pipeline requires CUDA. |
 | `top_K` | Reserved; does not limit detections or poses. |
-| `crop_size` | Defaults to `256`; must match the network and visualization layout, rather than the original image size. |
+| `crop_size` | Defaults to `256`; must match the network, rather than the original image size. Visualization requires `256`; disable `hccepose_vis` for other sizes. |
 | `efficientnet_key` | `None` selects ResNet; other values select EfficientNet. Must match the checkpoint. |
 | `megapose_model_name_rgb`, `megapose_model_name_rgbd` | Model names used when registering MegaPose. |
 | `hccepose_acceleration` | `'pytorch'`, `'onnx'` or `'tensorrt'`; selects the network execution backend. |

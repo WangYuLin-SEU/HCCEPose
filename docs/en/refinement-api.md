@@ -94,6 +94,8 @@ results_rgbd = tester.predict(cam_K, image_bgr, [1], depth=depth_m, use_megapose
 
 Omitting depth selects RGB; registered meter depth selects RGB-D. Registration uses all loader objects and millimeter meshes. Inference runs in a separate environment. See [results](results-api.md) for scores and valid instance indices.
 
+Tester refines only successful PnP seeds with finite poses and positive depth. Skipped instances retain their initial poses and `pnp_success` flags; non-finite or non-positive-depth refinement results are not applied. `megapose_valid_pose_ids` indexes the original instance rows, and `megapose_scores` follows those indices.
+
 ## Repeated processing and resources
 
 Reuse initialized HccePose and WAPR objects across frames. `Refinement.refinement_group` provides both `Refinement_MP` and `Refinement_WAPR`, along with shared RGB-D reading and mask restoration. Creating `Refinement_WAPR` does not load pose weights; its first nonempty inference call constructs the public backend, which may prepare resources. Populate the caches described in [Installation](installation.md) before working offline.

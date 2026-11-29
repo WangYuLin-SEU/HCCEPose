@@ -10,6 +10,33 @@ python s4_p2_test_bf_pbr_bop_challenge.py
 
 For LM-O, the script writes two prediction files to the dataset directory. It puts `-1` in the CSV runtime field to indicate that runtime was not measured. To obtain benchmark scores, evaluate the predictions with the official tools or submit them to BOP.
 
+## Local scoring
+
+The bundled toolkit parses the dataset and split from names such as `det6d_lmo-test.csv` and `seg2d_lmo-test.json`. Prepare scoring copies of the exported files; keep their contents and original filenames unchanged:
+
+```python
+import os
+import shutil
+
+dataset_path = os.path.join("data", "lmo")
+results_path = os.path.join("outputs", "bop")
+os.makedirs(results_path, exist_ok=True)
+shutil.copyfile(os.path.join(dataset_path, "det6d_lmo.csv"),
+                os.path.join(results_path, "det6d_lmo-test.csv"))
+shutil.copyfile(os.path.join(dataset_path, "seg2d_lmo.json"),
+                os.path.join(results_path, "seg2d_lmo-test.json"))
+```
+
+With the toolkit unpacked, run its actual evaluation entry points from the repository root:
+
+```bash
+export BOP_PATH="$PWD/data"
+python bop_toolkit/scripts/eval_bop19_pose.py --results_path=outputs/bop --result_filenames=det6d_lmo-test.csv --renderer_type=vispy
+python bop_toolkit/scripts/eval_bop22_coco.py --results_path=outputs/bop --result_filenames=seg2d_lmo-test.json --ann_type=segm
+```
+
+`BOP_PATH` points to the root containing `lmo/`, not to `lmo/` itself. Set `dataset_path` and `BOP_PATH` to your data locations. Scoring also requires the official test data, evaluation models, ground truth and target lists. The JSON command evaluates segmentation; `--results_path` identifies the prediction directory. Historical downloadable result files keep their existing names.
+
 ## Pretrained weights
 
 | Dataset | Weights |

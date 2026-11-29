@@ -40,6 +40,8 @@ report = Tester.postprocess_saved_wapr(
 retained = report["retained_records"]
 ```
 
+The saved-result API requires a separate output file. It rejects paths that refer to the raw JSON, original image or camera file, including symlink and hardlink aliases, before reading or writing the inputs.
+
 `Tester.postprocess_wapr(records, meshes_by_id, cam_K, image.shape, wbps_threshold, nms_iou_threshold, device)` handles existing in-memory records. `meshes_by_id` maps each qualifying BOP ID to its meter mesh. All three WAPR prediction modes use this same method inside `Tester`; no filtering or NMS implementation is kept in the entry script or refinement group.
 
 ## Two different thresholds

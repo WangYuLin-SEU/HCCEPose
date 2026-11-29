@@ -40,6 +40,8 @@ report = Tester.postprocess_saved_wapr(
 retained = report["retained_records"]
 ```
 
+重新筛选接口要求单独的输出文件。在读写输入前，会拒绝与原始 JSON、原图或相机文件相同的输出路径，也会检查软链接和硬链接别名。
+
 `Tester.postprocess_wapr(records, meshes_by_id, cam_K, image.shape, wbps_threshold, nms_iou_threshold, device)` 用于处理已有内存记录。`meshes_by_id` 将通过评分的 BOP 编号映射到米制网格。三种 WAPR 预测模式均在 Tester 内调用这个方法，入口脚本及 refinement group 不再保留筛选或 NMS 实现。
 
 ## 两个不同的阈值

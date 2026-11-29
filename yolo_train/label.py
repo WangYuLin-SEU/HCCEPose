@@ -172,6 +172,9 @@ def generate_yaml(output_path, obj_id_list):
         - 无
     '''
 
+    # Ultralytics resolves relative split paths from the YAML directory, not this caller.
+    # Ultralytics 按 YAML 所在目录解析相对 split 路径，因此先固定输出根的绝对位置。
+    output_path = os.path.abspath(output_path)
     yolo_configs_dir = os.path.join(output_path, "yolo_configs")
     os.makedirs(yolo_configs_dir, exist_ok=True)
     images_dir = os.path.join(output_path, "images")

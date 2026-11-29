@@ -438,6 +438,14 @@ class HccePoseOnnxRunner:
         self.ort_module = ort
         _prepare_onnxruntime_cuda(ort)
         available = ort.get_available_providers()
+        # Provider IDs use logical CUDA indices, after CUDA_VISIBLE_DEVICES mapping.
+        # provider 使用 CUDA_VISIBLE_DEVICES 映射后的逻辑编号，与 PyTorch 保持一致。
+        runtime_device = torch.device(self.device)
+        device_id = 0
+        if runtime_device.type == 'cuda':
+            device_id = runtime_device.index
+            if device_id is None:
+                device_id = torch.cuda.current_device()
         providers = []
         if self.provider == 'tensorrt':
             _prepare_tensorrt_libraries()
@@ -445,11 +453,12 @@ class HccePoseOnnxRunner:
             trt_cache_dir.mkdir(parents=True, exist_ok=True)
             if 'TensorrtExecutionProvider' in available:
                 providers.append(('TensorrtExecutionProvider', {
+                    'device_id': device_id,
                     'trt_engine_cache_enable': 'True',
                     'trt_engine_cache_path': str(trt_cache_dir),
                 }))
         if str(self.device).startswith('cuda') and 'CUDAExecutionProvider' in available:
-            providers.append('CUDAExecutionProvider')
+            providers.append(('CUDAExecutionProvider', {'device_id': device_id}))
         if 'CPUExecutionProvider' in available:
             providers.append('CPUExecutionProvider')
         if len(providers) == 0:

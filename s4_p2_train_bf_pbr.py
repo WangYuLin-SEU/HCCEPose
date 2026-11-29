@@ -65,6 +65,10 @@ def _reset_batch_norm_running_stats(net):
             module.reset_running_stats()
 
 def test(obj_ply, obj_info, net: HccePose_BF_Net, test_loader: torch.utils.data.DataLoader):
+    # Empty monitoring must fail before switching model state or computing a mean.
+    # 空监控集在切换模型状态或计算均值前报错，避免 NaN 分数及先验进入 checkpoint。
+    if len(test_loader) == 0:
+        raise ValueError('Monitoring loader is empty; check the selected object and monitoring sample ratio')
     net.eval()
     add_list_l = []
     for batch_idx, (rgb_c, mask_vis_c, GT_Front_hcce, GT_Back_hcce, Bbox, cam_K, cam_R_m2c, cam_t_m2c) in tqdm(enumerate(test_loader)):
@@ -224,6 +228,18 @@ if __name__ == '__main__':
         
         
         obj_path = bop_dataset_item.obj_model_list[bop_dataset_item.obj_id_list.index(obj_id)]
+        # Preserve the 1% monitoring policy and reject objects without usable batches.
+        # 保持 1% 监控比例，对无法组成训练批次或监控集为空的物体明确报错。
+        train_bop_dataset_back_front_item.update_obj_id(obj_id, obj_path)
+        test_bop_dataset_back_front_item.update_obj_id(obj_id, obj_path)
+        train_count = len(train_bop_dataset_back_front_item)
+        monitor_count = len(test_bop_dataset_back_front_item)
+        if train_count < batch_size or monitor_count == 0:
+            raise ValueError(
+                f'Object {obj_id}: {train_count} training records, {monitor_count} monitoring records; '
+                f'require at least one full training batch (batch_size={batch_size}, drop_last=True) '
+                f'and a nonempty monitoring set (ratio={test_bop_dataset_back_front_item.ratio})'
+            )
         print(obj_path)
         obj_ply = load_ply(obj_path)
         obj_info = bop_dataset_item.obj_info_list[bop_dataset_item.obj_id_list.index(obj_id)]
@@ -279,10 +295,8 @@ if __name__ == '__main__':
         
         # Update the training and testing data loaders respectively.
         # 分别更新训练和测试数据加载器。
-        train_bop_dataset_back_front_item.update_obj_id(obj_id, obj_path)
         train_loader = torch.utils.data.DataLoader(train_bop_dataset_back_front_item, batch_size=batch_size, 
                                                 shuffle=True, num_workers=num_workers, drop_last=True) 
-        test_bop_dataset_back_front_item.update_obj_id(obj_id, obj_path)
         test_loader = torch.utils.data.DataLoader(test_bop_dataset_back_front_item, batch_size=batch_size, 
                                                 shuffle=False, num_workers=num_workers, drop_last=False) 
         

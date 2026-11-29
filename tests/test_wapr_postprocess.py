@@ -161,19 +161,22 @@ def test_file_recipe_units_output_and_raw_preservation(tmp_path, nms_backend):
 
 
 @pytest.mark.parametrize('mode', ['same_path', 'symlink', 'hardlink'])
-def test_raw_file_cannot_be_overwritten(tmp_path, mode, nms_backend):
+@pytest.mark.parametrize('source_name', ['raw', 'image', 'intrinsics'])
+def test_source_inputs_cannot_be_overwritten(tmp_path, mode, source_name, nms_backend):
     dataset, image, intrinsics, raw = example_files(tmp_path)
-    output = raw
+    source = {'raw': raw, 'image': image, 'intrinsics': intrinsics}[source_name]
+    output = source
     if mode == 'symlink':
-        output = tmp_path / 'raw-link.json'
-        output.symlink_to(raw)
+        output = tmp_path / 'output-link.json'
+        output.symlink_to(source)
     elif mode == 'hardlink':
-        output = tmp_path / 'raw-hardlink.json'
-        os.link(raw, output)
-    original = raw.read_bytes()
+        output = tmp_path / 'output-hardlink.json'
+        os.link(source, output)
+    original = {path: path.read_bytes() for path in [raw, image, intrinsics]}
     with pytest.raises(ValueError, match='separate output'):
         PoseTester.postprocess_saved_wapr(str(dataset), str(image), str(intrinsics), str(raw), str(output), 0.75, 0.5)
-    assert raw.read_bytes() == original and not nms_backend[0]
+    assert all(path.read_bytes() == content for path, content in original.items())
+    assert not nms_backend[0]
 
 
 def test_backend_error_is_not_silent_success(nms_backend, monkeypatch):

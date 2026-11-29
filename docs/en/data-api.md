@@ -72,7 +72,7 @@ Before passing either dataset to a `DataLoader`, select the object with `update_
 
 Training samples return `(rgb_c, mask_vis_c, GT_Front_hcce, GT_Back_hcce)`. Evaluation samples additionally return `(Bbox, cam_K, cam_R_m2c, cam_t_m2c)`; with external detections they append `(scene_id, image_id, score)`. Crops are BGR-normalized tensors. Existing training recipes handle batching, current-object selection and checkpoint metadata.
 
-Missing front or back label images are filled with zeros. Check the generated labels and inspect a few samples before training.
+Training requires readable front and back coordinate labels matching the RGB image dimensions. Missing or unreadable labels raise `FileNotFoundError`; mismatched dimensions raise `ValueError`. The evaluation loader may use zero placeholders when coordinate ground truth is unavailable. Check generated labels and inspect a few samples before training.
 
 External bbox JSON entries use `scene_id`, `image_id`, `category_id`, `bbox`, and `score`; the score filter is strictly `score > bbox_2D_score_threshold`. The BOP challenge script provides an existing integration example.
 

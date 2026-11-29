@@ -74,4 +74,4 @@ demo-bin-picking
 
 Next, [generate the front and back coordinate labels](coordinate-labels.md) for the pose network.
 
-Relative paths resolve from the repository root as required above. Dataset, PBR, configuration and weight paths are constructed separately without repeating the root. A final weight file still needs an actual inference check.
+Relative paths resolve from the repository root as required above. The YAML generator resolves its output directory to an absolute path and writes absolute split-file paths, so Ultralytics does not prepend the YAML directory a second time. Detector class order follows `models_info.json`. A final weight file still needs an actual inference check.

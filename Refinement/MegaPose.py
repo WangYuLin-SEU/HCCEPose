@@ -826,75 +826,85 @@ def _run_megapose_job(input_json_path, input_npz_path, output_npz_path):
         renderer_kwargs=renderer_kwargs,
         models_root=models_root,
     )
-    pose_estimator = PoseEstimator(
-        refiner_model=refiner_model,
-        coarse_model=coarse_model,
-        detector_model=None,
-        depth_refiner=None,
-        bsz_objects=8,
-        bsz_images=128,
-    ).cuda()
-
-    observation = ObservationTensor.from_numpy(rgb, depth if model_info['requires_depth'] else None, K).cuda()
-    infos = pd.DataFrame(dict(
-        label=list(meta['labels']),
-        batch_im_id=0,
-        instance_id=np.arange(len(meta['labels'])),
-    ))
-
-    vis_image = None
-    if has_initial_poses:
-        coarse_estimates = PandasTensorCollection(
-            infos=infos.copy(),
-            poses=torch.as_tensor(initial_poses).float(),
+    try:
+        pose_estimator = PoseEstimator(
+            refiner_model=refiner_model,
+            coarse_model=coarse_model,
+            detector_model=None,
+            depth_refiner=None,
+            bsz_objects=8,
+            bsz_images=128,
         ).cuda()
-        preds, refiner_extra = pose_estimator.forward_refiner(
-            observation,
-            coarse_estimates,
-            n_iterations=model_info['inference_parameters']['n_refiner_iterations'],
-            keep_all_outputs=vis_enabled,
-        )
-        predictions = preds[f"iteration={model_info['inference_parameters']['n_refiner_iterations']}"]
-        if vis_enabled:
-            vis_image = _megapose_build_refinement_visualization(
-                refiner_extra.get('outputs', []),
-                vis_geometry=vis_geometry,
-                vis_stages=vis_stages,
-                vis_max_items=vis_max_items,
-            )
-    else:
-        detections = PandasTensorCollection(infos=infos, bboxes=torch.as_tensor(bboxes_xyxy).float()).cuda()
-        predictions, _ = pose_estimator.run_inference_pipeline(
-            observation,
-            detections=detections,
-            **model_info['inference_parameters']
-        )
 
-    # Derive one permutation before sorting so poses and scores keep their instance identity.
-    # 排序前只计算一次排列，使位姿和分数始终对应同一实例。
-    order = predictions.infos['instance_id'].to_numpy(dtype=np.int64)
-    pose_order = np.argsort(order, kind='stable')
-    infos = predictions.infos.iloc[pose_order].reset_index(drop=True)
-    poses = predictions.poses.cpu().numpy().astype(np.float32)
-    poses = poses[pose_order]
-    if has_initial_poses:
-        scores = np.zeros((poses.shape[0],), dtype=np.float32)
-    elif 'pose_score' in infos:
-        scores = infos['pose_score'].to_numpy(dtype=np.float32)
-    elif 'pose_logit' in infos:
-        scores = infos['pose_logit'].to_numpy(dtype=np.float32)
-    else:
-        scores = np.zeros((poses.shape[0],), dtype=np.float32)
-    valid_ids = order[pose_order]
-    save_dict = {
-        'poses': poses,
-        'scores': scores,
-        'valid_ids': valid_ids,
-    }
-    if vis_image is not None:
-        # Visualization is assembled in BGR (tensor panels converted before cv2 drawing).
-        save_dict['vis_image'] = vis_image.astype(np.uint8)
-    np.savez_compressed(output_npz_path, **save_dict)
+        observation = ObservationTensor.from_numpy(rgb, depth if model_info['requires_depth'] else None, K).cuda()
+        infos = pd.DataFrame(dict(
+            label=list(meta['labels']),
+            batch_im_id=0,
+            instance_id=np.arange(len(meta['labels'])),
+        ))
+
+        vis_image = None
+        if has_initial_poses:
+            coarse_estimates = PandasTensorCollection(
+                infos=infos.copy(),
+                poses=torch.as_tensor(initial_poses).float(),
+            ).cuda()
+            preds, refiner_extra = pose_estimator.forward_refiner(
+                observation,
+                coarse_estimates,
+                n_iterations=model_info['inference_parameters']['n_refiner_iterations'],
+                keep_all_outputs=vis_enabled,
+            )
+            predictions = preds[f"iteration={model_info['inference_parameters']['n_refiner_iterations']}"]
+            if vis_enabled:
+                vis_image = _megapose_build_refinement_visualization(
+                    refiner_extra.get('outputs', []),
+                    vis_geometry=vis_geometry,
+                    vis_stages=vis_stages,
+                    vis_max_items=vis_max_items,
+                )
+        else:
+            detections = PandasTensorCollection(infos=infos, bboxes=torch.as_tensor(bboxes_xyxy).float()).cuda()
+            predictions, _ = pose_estimator.run_inference_pipeline(
+                observation,
+                detections=detections,
+                **model_info['inference_parameters']
+            )
+
+        # Derive one permutation before sorting so poses and scores keep their instance identity.
+        # 排序前只计算一次排列，使位姿和分数始终对应同一实例。
+        order = predictions.infos['instance_id'].to_numpy(dtype=np.int64)
+        pose_order = np.argsort(order, kind='stable')
+        infos = predictions.infos.iloc[pose_order].reset_index(drop=True)
+        poses = predictions.poses.cpu().numpy().astype(np.float32)
+        poses = poses[pose_order]
+        if has_initial_poses:
+            scores = np.zeros((poses.shape[0],), dtype=np.float32)
+        elif 'pose_score' in infos:
+            scores = infos['pose_score'].to_numpy(dtype=np.float32)
+        elif 'pose_logit' in infos:
+            scores = infos['pose_logit'].to_numpy(dtype=np.float32)
+        else:
+            scores = np.zeros((poses.shape[0],), dtype=np.float32)
+        valid_ids = order[pose_order]
+        save_dict = {
+            'poses': poses,
+            'scores': scores,
+            'valid_ids': valid_ids,
+        }
+        if vis_image is not None:
+            # Visualization is assembled in BGR (tensor panels converted before cv2 drawing).
+            save_dict['vis_image'] = vis_image.astype(np.uint8)
+        np.savez_compressed(output_npz_path, **save_dict)
+    finally:
+        # End the renderer workers before Python joins its multiprocessing children.
+        # 在 Python 等待多进程子任务前主动结束渲染 worker，避免输出后仍无法退出。
+        closed_renderers = []
+        for model in (coarse_model, refiner_model):
+            renderer = getattr(model, 'renderer', None)
+            if renderer is not None and not any(renderer is item for item in closed_renderers):
+                renderer.stop()
+                closed_renderers.append(renderer)
 
 
 if __name__ == '__main__':

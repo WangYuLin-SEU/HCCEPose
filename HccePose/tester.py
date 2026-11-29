@@ -293,14 +293,17 @@ class Tester:
     def postprocess_saved_wapr(dataset_root, image_path, intrinsics_path, input_path, output_path,
                                wbps_threshold=0.75, nms_iou_threshold=0.5,
                                device='cuda:0', mesh_scale_to_m=1e-3):
-        """Recheck saved WAPR records through Tester without loading inference models.
-        通过 Tester 重新筛选已保存的 WAPR 记录，不加载推理模型，不覆盖原始 JSON。
+        """Recheck saved WAPR records without loading models or overwriting source inputs.
+        重新筛选已保存的 WAPR 记录，不加载模型，也不覆盖原始结果、图像或标定。
         """
-        same_file = os.path.realpath(input_path) == os.path.realpath(output_path)
-        if os.path.exists(input_path) and os.path.exists(output_path):
-            same_file = same_file or os.path.samefile(input_path, output_path)
-        if same_file:
-            raise ValueError('Choose a separate output file; raw input must not be overwritten')
+        # Protect source inputs before reading them, including symlink and hardlink aliases.
+        # 读取前保护所有源输入，输出的软链接、硬链接也不能指向这些文件。
+        for source_path in (input_path, image_path, intrinsics_path):
+            same_file = os.path.realpath(source_path) == os.path.realpath(output_path)
+            if os.path.exists(source_path) and os.path.exists(output_path):
+                same_file = same_file or os.path.samefile(source_path, output_path)
+            if same_file:
+                raise ValueError(f'Choose a separate output file; source input must not be overwritten: {source_path}')
         if not np.isfinite(wbps_threshold) or not np.isfinite(nms_iou_threshold) or not 0 <= nms_iou_threshold <= 1:
             raise ValueError('Use a finite score threshold and an IoU threshold in [0,1]')
         if not np.isfinite(mesh_scale_to_m) or mesh_scale_to_m <= 0:
@@ -483,16 +486,17 @@ class Tester:
         print('MegaPose is registered.')
 
     def _run_megapose_refinement(self, obj_id, cam_K, img, depth, pred_Rts,
-                                  megapose_vis=False, megapose_vis_stages=None):
+                                  megapose_vis=False, megapose_vis_stages=None,
+                                  pnp_success=None):
         '''
         ---
         ---
         Run MegaPose refinement on HccePose pose hypotheses.
         ---
         ---
-        Converts translations to meters for MegaPose, calls `inference_batch`,
-        then maps refined translations back to millimeters with several fallback
-        shapes for partial updates.
+        Selects valid initial poses, converts translations to meters for MegaPose,
+        then maps finite refinement results back to the original instance rows in
+        millimeters. Skipped or invalid results retain their initial poses.
 
         Args:
             - obj_id: Object id for all hypotheses in the batch.
@@ -501,13 +505,14 @@ class Tester:
             - depth: Optional depth map (float32) or None for RGB-only path.
             - pred_Rts: Initial poses (mm translation).
             - megapose_vis, megapose_vis_stages: Visualization flags.
+            - pnp_success: Optional per-instance PnP success flags.
 
         Returns:
             - Tuple of refined poses, scores, valid indices, visualization image.
         ---
         ---
         在 HccePose 初始位姿上做 MegaPose 微调（不重新检测）；支持 RGB / RGBD，
-        成功后返回更新位姿、分数、有效 id 与可视化。
+        仅传入有效初值，并将有限的精修结果映射回原实例；跳过项保留初始位姿。
 
         参数:
             - obj_id: 当前批假设对应的物体 id。
@@ -516,6 +521,7 @@ class Tester:
             - depth: 可选深度；无则走纯 RGB。
             - pred_Rts: 初始位姿（平移毫米）。
             - megapose_vis, megapose_vis_stages: 可视化选项。
+            - pnp_success: 可选的逐实例 PnP 成功标志。
 
         返回:
             - 微调位姿、分数、有效索引、可视化图组成的元组。
@@ -524,10 +530,23 @@ class Tester:
             return pred_Rts, None, np.array([], dtype=np.int64), None
 
         pred_Rts_np = np.asarray(pred_Rts, dtype=np.float32)
-        if pred_Rts_np.shape[0] == 0:
+        if pred_Rts_np.size == 0:
+            return pred_Rts, None, np.array([], dtype=np.int64), None
+        if pred_Rts_np.ndim != 3 or pred_Rts_np.shape[1:] != (4, 4):
+            raise ValueError('MegaPose initial poses must have shape (N, 4, 4)')
+        # Keep zero-depth failure placeholders out of the refiner's projection arithmetic.
+        # 不将零深度的失败占位传入精修器的投影运算。
+        valid_seeds = np.isfinite(pred_Rts_np).all(axis=(1, 2)) & (pred_Rts_np[:, 2, 3] > 0)
+        if pnp_success is not None:
+            pnp_success = np.asarray(pnp_success, dtype=bool)
+            if pnp_success.shape != (len(pred_Rts_np),):
+                raise ValueError('PnP success flags must match the initial pose count')
+            valid_seeds &= pnp_success
+        seed_indices = np.flatnonzero(valid_seeds)
+        if seed_indices.size == 0:
             return pred_Rts, None, np.array([], dtype=np.int64), None
 
-        initial_poses_m = pred_Rts_np.copy()
+        initial_poses_m = pred_Rts_np[seed_indices].copy()
         initial_poses_m[:, :3, 3] *= 1e-3
         obj_ids_np = np.full((initial_poses_m.shape[0],), int(obj_id), dtype=np.int64)
         megapose_depth = None if depth is None else depth.astype(np.float32).copy()
@@ -548,20 +567,33 @@ class Tester:
         if megapose_Rts_m is None or megapose_scores is None:
             return pred_Rts, None, np.array([], dtype=np.int64), megapose_vis_image
 
-        refined_Rts = pred_Rts_np.astype(np.float32).copy()
-        megapose_subset = megapose_Rts_m.astype(np.float32).copy()
-        megapose_subset[:, :3, 3] *= 1000.0
-
-        if megapose_subset.shape[0] == refined_Rts.shape[0]:
-            valid_pose_ids = np.arange(refined_Rts.shape[0], dtype=np.int64)
-            return megapose_subset, megapose_scores.astype(np.float32), valid_pose_ids, megapose_vis_image
-
-        valid_pose_ids = np.asarray(valid_pose_ids, dtype=np.int64)
-        if valid_pose_ids.shape[0] == megapose_subset.shape[0] and valid_pose_ids.size > 0 and np.max(valid_pose_ids) < refined_Rts.shape[0]:
-            refined_Rts[valid_pose_ids] = megapose_subset
-            return refined_Rts, megapose_scores.astype(np.float32), valid_pose_ids, megapose_vis_image
-
-        return pred_Rts, None, np.array([], dtype=np.int64), megapose_vis_image
+        megapose_subset = np.asarray(megapose_Rts_m, dtype=np.float32).copy()
+        megapose_scores = np.asarray(megapose_scores, dtype=np.float32).reshape(-1)
+        if megapose_subset.ndim != 3 or megapose_subset.shape[1:] != (4, 4) or len(megapose_scores) != len(megapose_subset):
+            raise ValueError('MegaPose must return one score for each (4, 4) pose')
+        if len(megapose_subset) == 0:
+            return pred_Rts, None, np.array([], dtype=np.int64), megapose_vis_image
+        if valid_pose_ids is None:
+            if len(megapose_subset) != len(seed_indices):
+                raise ValueError('Partial MegaPose results require instance indices')
+            valid_pose_ids = np.arange(len(seed_indices), dtype=np.int64)
+        else:
+            valid_pose_ids = np.asarray(valid_pose_ids, dtype=np.int64)
+        if (valid_pose_ids.shape != (len(megapose_subset),) or np.any(valid_pose_ids < 0)
+                or np.any(valid_pose_ids >= len(seed_indices)) or len(np.unique(valid_pose_ids)) != len(valid_pose_ids)):
+            raise ValueError('MegaPose result indices must identify distinct input seeds')
+        with np.errstate(over='ignore', invalid='ignore'):
+            megapose_subset[:, :3, 3] *= 1000.0
+        valid_results = (np.isfinite(megapose_subset).all(axis=(1, 2))
+                         & np.isfinite(megapose_scores) & (megapose_subset[:, 2, 3] > 0))
+        if not np.any(valid_results):
+            return pred_Rts, None, np.array([], dtype=np.int64), megapose_vis_image
+        # Backend indices refer to the compact seed batch, not the original detections.
+        # 后端索引对应筛选后的初值批次，需要还原到原检测实例。
+        refined_ids = seed_indices[valid_pose_ids[valid_results]]
+        refined_Rts = pred_Rts_np.copy()
+        refined_Rts[refined_ids] = megapose_subset[valid_results]
+        return refined_Rts, megapose_scores[valid_results], refined_ids, megapose_vis_image
 
     @torch.inference_mode()
     def register_wapr(self):
@@ -667,6 +699,10 @@ class Tester:
         深度使用米。WAPR 支持 estimate（不用 PnP）、hybrid（PnP 与 WAPR 候选混合）
         和 refine（仅精修 PnP 初值）；统一执行 WBPS 筛选与渲染掩码 NMS，Rts 平移仍为毫米。
         """
+        # A rejected WAPR call must not expose the previous frame as its raw output.
+        # WAPR 调用被拒绝时，也不能把上一帧记录误当成本次原始输出。
+        if use_wapr:
+            self.last_wapr_raw_records = None
         if wapr_mode not in ('estimate', 'hybrid', 'refine'):
             raise ValueError('WAPR mode must be estimate, hybrid or refine')
         if not use_wapr and wapr_mode != 'estimate':
@@ -675,7 +711,6 @@ class Tester:
         if use_wapr and use_megapose:
             raise ValueError('Choose either WAPR mask estimation or MegaPose refinement for one predict call')
         if use_wapr:
-            self.last_wapr_raw_records = None
             if not np.isfinite(wbps_threshold) or not np.isfinite(wapr_nms_iou_threshold) or not 0 <= wapr_nms_iou_threshold <= 1:
                 raise ValueError('Use a finite WBPS threshold and a WAPR NMS IoU threshold in [0,1]')
             if img.dtype != np.uint8 or img.ndim != 3 or img.shape[2] != 3:
@@ -712,6 +747,10 @@ class Tester:
                         f"in checkpoint {info['checkpoint_path']}"
                     )
 
+        # The existing visualization tiles expect 128x128 maps from 256x256 crops.
+        # 现有可视化拼图要求 256x256 裁剪对应的 128x128 编码图。
+        if self.show_op and self.crop_size != 256:
+            raise ValueError('Visualization requires crop_size=256; use hccepose_vis=False for other crop sizes')
         depth_m = None if depth is None else depth.astype(np.float32, copy=False)
         height, width = img.shape[:2]
         ratio, scaled_h, scaled_w, padded_h, padded_w, top, left = inference_image_geometry(height, width)
@@ -847,6 +886,7 @@ class Tester:
                                 hccepose_Rts,
                                 megapose_vis=megapose_vis,
                                 megapose_vis_stages=megapose_vis_stages,
+                                pnp_success=pred_results['pnp_success'],
                             )
                             if megapose_vis_image is not None:
                                 pred_results['megapose_vis'] = megapose_vis_image

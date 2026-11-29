@@ -54,6 +54,8 @@ demo-tex-objs
 
 During training, `test()` samples 1% of the same `train_pbr` split to monitor progress. For benchmark scores, run [BOP evaluation](bop-evaluation.md) on the corresponding test split.
 
+Before loading a network, the training entry checks that the selected object has at least one full training batch and a nonempty monitoring set after integer truncation of the 1% sample count. Otherwise it reports the object ID and both record counts. An empty monitoring loader also raises an error instead of producing a NaN score or prior. The sampling ratio remains unchanged.
+
 Local monitoring uses ADD-S for objects with a nontrivial symmetry transform and ADD otherwise; empty symmetry lists or identity-only transforms keep ADD. The pass threshold remains 10% of the object diameter. This monitoring metric does not replace official BOP scoring.
 
 An existing checkpoint that cannot be restored stops training with its path and cause instead of silently resetting the step. Only a missing or empty checkpoint directory starts a new run.

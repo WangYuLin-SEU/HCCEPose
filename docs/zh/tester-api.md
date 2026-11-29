@@ -28,7 +28,7 @@ tester = Tester(
 | `hccepose_vis` | 非 `None` 时覆盖 `show_op`；控制四个基础可视化字段。 |
 | `CUDA_DEVICE` | CUDA 编号字符串，如 `'0'`。当前推理流程需要 CUDA。 |
 | `top_K` | 预留参数，不限制实际检测或位姿数量。 |
-| `crop_size` | 默认 `256`；需与网络及可视化布局匹配，不用于更改原图分辨率。 |
+| `crop_size` | 默认 `256`，需与网络匹配，不用于更改原图分辨率。可视化要求 `256`；使用其他尺寸时关闭 `hccepose_vis`。 |
 | `efficientnet_key` | `None` 使用 ResNet 分支，其他值选择 EfficientNet；必须匹配权重。 |
 | `megapose_model_name_rgb`、`megapose_model_name_rgbd` | MegaPose 注册时采用的模型名称。 |
 | `hccepose_acceleration` | `'pytorch'`、`'onnx'` 或 `'tensorrt'`，仅选择网络执行后端。 |

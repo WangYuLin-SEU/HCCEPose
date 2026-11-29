@@ -72,7 +72,7 @@ test_bop_dataset_back_front(
 
 训练样本返回 `(rgb_c, mask_vis_c, GT_Front_hcce, GT_Back_hcce)`。评测样本追加 `(Bbox, cam_K, cam_R_m2c, cam_t_m2c)`；使用外部检测时再追加 `(scene_id, image_id, score)`。裁剪图为 BGR 归一化张量。现有训练脚本已处理批次、当前物体选择和 checkpoint 元数据。
 
-缺失的正背面标签图会被零填充。训练前请检查生成的标签，并抽查几个样本。
+训练必须提供可读取、且画幅与 RGB 一致的正背面坐标标签。标签缺失或无法解码时抛出 `FileNotFoundError`，画幅不匹配时抛出 `ValueError`。评测加载器在没有坐标真值时可以使用零占位。训练前请检查生成的标签，并抽查几个样本。
 
 外部 bbox JSON 条目使用 `scene_id`、`image_id`、`category_id`、`bbox` 和 `score`，分数筛选条件为严格的 `score > bbox_2D_score_threshold`。BOP 挑战脚本提供了现成接入示例。
 

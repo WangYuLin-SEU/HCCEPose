@@ -10,6 +10,33 @@ python s4_p2_test_bf_pbr_bop_challenge.py
 
 LM-O 的两个输出文件位于数据集目录下。CSV 中的运行时间填为 `-1`，表示未记录耗时。要得到基准分数，还需用官方评测工具为这些预测打分或提交到 BOP。
 
+## 本地评分
+
+随附工具包会从 `det6d_lmo-test.csv`、`seg2d_lmo-test.json` 这类文件名解析数据集和划分。先为导出的文件准备评分副本，保留原文件的内容和名称：
+
+```python
+import os
+import shutil
+
+dataset_path = os.path.join("data", "lmo")
+results_path = os.path.join("outputs", "bop")
+os.makedirs(results_path, exist_ok=True)
+shutil.copyfile(os.path.join(dataset_path, "det6d_lmo.csv"),
+                os.path.join(results_path, "det6d_lmo-test.csv"))
+shutil.copyfile(os.path.join(dataset_path, "seg2d_lmo.json"),
+                os.path.join(results_path, "seg2d_lmo-test.json"))
+```
+
+解压工具包后，从仓库根目录调用实际的评分入口：
+
+```bash
+export BOP_PATH="$PWD/data"
+python bop_toolkit/scripts/eval_bop19_pose.py --results_path=outputs/bop --result_filenames=det6d_lmo-test.csv --renderer_type=vispy
+python bop_toolkit/scripts/eval_bop22_coco.py --results_path=outputs/bop --result_filenames=seg2d_lmo-test.json --ann_type=segm
+```
+
+`BOP_PATH` 指向包含 `lmo/` 的数据根，而不是 `lmo/` 本身。请按实际位置设置 `dataset_path` 和 `BOP_PATH`。完整评分还需要官方测试数据、评测模型、真值及目标列表。JSON 命令评估的是分割结果；`--results_path` 指定预测文件目录。历史下载结果保留现有名称。
+
 ## 预训练权重
 
 | 数据集 | 权重 |

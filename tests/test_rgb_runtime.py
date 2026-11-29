@@ -39,7 +39,8 @@ def runtime():
     return tester
 
 
-def test_stride_padding_and_per_detection_pnp_status(runtime):
+@pytest.mark.parametrize('use_megapose', [False, True])
+def test_stride_padding_and_per_detection_pnp_status(runtime, use_megapose):
     tester = object.__new__(runtime.Tester)
     tester.bop_dataset_item = SimpleNamespace(obj_id_list=[1])
     tester.HccePose_Item_info = {1: {'keypoints_': [1]}}
@@ -75,10 +76,121 @@ def test_stride_padding_and_per_detection_pnp_status(runtime):
 
     tester.model_yolo = detect
     tester.HccePose_Runtime_Item = {1: SimpleNamespace(inference_batch=infer)}
-    group = tester.predict(camera, image, [1])[1]
+    refined_batches = []
+
+    def refine(*args, initial_poses, **kwargs):
+        refined_batches.append(initial_poses.copy())
+        return initial_poses.copy(), np.array([0.7], np.float32), np.array([0]), None
+
+    tester.megapose_registered = True
+    tester.MegaPose_Item = SimpleNamespace(inference_batch=refine, last_visualization=None)
+    group = tester.predict(camera, image, [1], use_megapose=use_megapose)[1]
     np.testing.assert_array_equal(group['pnp_success'], [True, False])
     np.testing.assert_allclose(group['Rts'][0, :3, 3], [0., 0., 180.], atol=1e-3)
     np.testing.assert_array_equal(group['Rts'][1], np.eye(4))
+    if use_megapose:
+        assert len(refined_batches) == 1 and refined_batches[0].shape == (1, 4, 4)
+        np.testing.assert_allclose(refined_batches[0][0, :3, 3], [0., 0., 0.180], atol=1e-6)
+        np.testing.assert_array_equal(group['megapose_valid_pose_ids'], [0])
+    else:
+        assert refined_batches == []
+
+
+@pytest.mark.parametrize('partial', [False, True])
+def test_megapose_valid_seed_selection_preserves_instance_rows(runtime, partial):
+    """Map a partial or reordered refiner batch back to the original detections.
+    将精修器的部分或重排批次映射回原检测行，不重编号或覆盖失败项。
+    """
+    tester = object.__new__(runtime.Tester)
+    initial = np.repeat(np.eye(4, dtype=np.float32)[None], 6, axis=0)
+    initial[:, 2, 3] = [700, 0, 800, np.nan, -100, 900]
+    pnp_success = np.array([True, False, False, True, True, True])
+    original = initial.copy()
+    calls = []
+
+    def refine(*args, initial_poses, **kwargs):
+        calls.append(initial_poses.copy())
+        ids = np.array([1] if partial else [1, 0])
+        poses = initial_poses[ids].copy()
+        poses[:, 2, 3] += 0.05
+        return poses, np.array([0.6] if partial else [0.6, 0.8]), ids, None
+
+    tester.MegaPose_Item = SimpleNamespace(inference_batch=refine, last_visualization=None)
+    poses, scores, ids, _ = tester._run_megapose_refinement(
+        1, np.eye(3), np.zeros((4, 4, 3), np.uint8), None, initial, pnp_success=pnp_success)
+    np.testing.assert_allclose(calls[0][:, 2, 3], [0.7, 0.9])
+    np.testing.assert_array_equal(ids, [5] if partial else [5, 0])
+    np.testing.assert_allclose(scores, [0.6] if partial else [0.6, 0.8])
+    np.testing.assert_allclose(poses[5, 2, 3], 950, atol=1e-3)
+    np.testing.assert_allclose(poses[0, 2, 3], 700 if partial else 750, atol=1e-3)
+    np.testing.assert_equal(poses[1:5], original[1:5])
+    np.testing.assert_equal(initial, original)
+
+
+@pytest.mark.parametrize('damage', ['nan_pose', 'zero_depth', 'negative_depth', 'nan_score', 'mm_overflow'])
+def test_megapose_invalid_result_keeps_original_pose(runtime, damage):
+    tester = object.__new__(runtime.Tester)
+    initial = np.repeat(np.eye(4, dtype=np.float32)[None], 2, axis=0)
+    initial[:, 2, 3] = [700, 900]
+
+    def refine(*args, initial_poses, **kwargs):
+        poses = initial_poses.copy()
+        scores = np.array([0.8, 0.6], np.float32)
+        if damage == 'nan_pose':
+            poses[0, 0, 3] = np.nan
+        elif damage == 'zero_depth':
+            poses[0, 2, 3] = 0
+        elif damage == 'negative_depth':
+            poses[0, 2, 3] = -1
+        elif damage == 'nan_score':
+            scores[0] = np.nan
+        else:
+            poses[0, 0, 3] = np.finfo(np.float32).max
+        poses[1, 2, 3] = 1.0
+        return poses, scores, np.array([0, 1]), None
+
+    tester.MegaPose_Item = SimpleNamespace(inference_batch=refine, last_visualization=None)
+    poses, scores, ids, _ = tester._run_megapose_refinement(
+        1, np.eye(3), np.zeros((4, 4, 3), np.uint8), None, initial, pnp_success=[True, True])
+    np.testing.assert_array_equal(poses[0], initial[0])
+    assert np.isfinite(poses).all() and poses[1, 2, 3] == 1000
+    np.testing.assert_array_equal(ids, [1])
+    np.testing.assert_allclose(scores, [0.6])
+
+
+def test_megapose_all_failed_pnp_skips_backend(runtime):
+    tester = object.__new__(runtime.Tester)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('Failed PnP instances must not be refined')
+
+    tester.MegaPose_Item = SimpleNamespace(inference_batch=unexpected, last_visualization=None)
+    initial = np.eye(4, dtype=np.float32)[None]
+    initial[0, 2, 3] = 700
+    poses, scores, ids, _ = tester._run_megapose_refinement(
+        1, np.eye(3), np.zeros((4, 4, 3), np.uint8), None, initial, pnp_success=[False])
+    np.testing.assert_array_equal(poses, initial)
+    assert scores is None and ids.size == 0
+
+
+@pytest.mark.parametrize('failure', ['mode', 'two_backends'])
+def test_rejected_wapr_call_clears_previous_raw_records(runtime, failure):
+    tester = object.__new__(runtime.Tester)
+    tester.last_wapr_raw_records = [{'previous_frame': True}]
+    with pytest.raises(ValueError):
+        tester.predict(np.eye(3), np.zeros((4, 4, 3), np.uint8), [1], use_wapr=True,
+                       wapr_mode='invalid' if failure == 'mode' else 'estimate',
+                       use_megapose=failure == 'two_backends')
+    assert tester.last_wapr_raw_records is None
+
+
+def test_nonstandard_visualization_crop_reports_requirement(runtime):
+    tester = object.__new__(runtime.Tester)
+    tester.HccePose_Item_info = {1: {'keypoints_': [1]}}
+    tester.show_op = True
+    tester.crop_size = 32
+    with pytest.raises(ValueError, match='crop_size=256'):
+        tester.predict(np.eye(3), np.zeros((32, 32, 3), np.uint8), [1])
 
 
 @pytest.mark.parametrize('mode', [0, 1, 2])
