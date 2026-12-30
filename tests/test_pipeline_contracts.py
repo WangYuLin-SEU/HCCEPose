@@ -199,6 +199,14 @@ def test_nontrivial_symmetry_keeps_adds(loader, symmetry):
 
 
 @pytest.mark.parametrize('mode', [1, 2])
+def test_add_s_rejects_mismatched_or_empty_pose_lists(loader):
+    points = {'pts': np.array([[0., 0., 0.], [10., 0., 0.]])}
+    pose = [np.eye(3), np.zeros((3, 1))]
+    with pytest.raises(ValueError, match='same length'):
+        add_s(points, {'diameter': 10.}, [pose, pose], [pose])
+    with pytest.raises(ValueError, match='must not be empty'):
+        add_s(points, {'diameter': 10.}, [], [])
+
 def test_pnp_prior_branch_identity_is_solver_independent(monkeypatch, mode):
     markers = {None: 1, 'b': 2, 'bf': 3, 'bfu': 4}
 
