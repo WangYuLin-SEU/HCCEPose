@@ -74,6 +74,10 @@ def add_s(obj_ply, obj_info, gt_list, pred_list):
         if axis.shape != (3,) or offset.shape != (3,) or not np.isfinite(axis).all() or not np.isfinite(offset).all() or np.linalg.norm(axis) == 0:
             raise ValueError('Continuous symmetry needs a finite nonzero axis and finite offset')
         has_symmetry = True
+    if len(gt_list) != len(pred_list):
+        raise ValueError('gt_list and pred_list must have the same length')
+    if len(gt_list) == 0:
+        raise ValueError('gt_list and pred_list must not be empty')
     e_list = []
     for (gt_Rt, pred_Rt) in zip(gt_list, pred_list):
         if has_symmetry:
